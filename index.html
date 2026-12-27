@@ -10,18 +10,34 @@
   h1 { font-size:20px; margin:0 0 12px; }
   button { font:inherit; border:0; border-radius:10px; padding:14px; background:#2b3440; color:#eef; touch-action:manipulation; }
   .primary { background:#2563eb; width:100%; }
-  .stop { background:#dc2626; width:100%; font-weight:700; font-size:20px; }
+  .stop { background:#7f1d1d; width:100%; font-weight:700; font-size:20px; }
   .car { background:#1a1f27; border-radius:14px; padding:14px; margin-top:14px; display:grid; gap:10px; }
   .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
   .info { display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; color:#aab; font-size:14px; }
   input[type=range] { width:100%; height:36px; }
   #msg { color:#fbbf24; min-height:1.4em; }
   #stopAll { margin-top:14px; }
+  .players { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  .players button { color:#fff; font-weight:700; padding:16px 4px; }
+  .players button:disabled { opacity:.35; }
+  .car { border:4px solid var(--c); }
+  .badge { background:var(--c); color:#fff; border-radius:8px; padding:8px; text-align:center; font-weight:700; font-size:20px; }
+  .go { background:#16a34a; font-weight:700; font-size:24px; padding:20px; }
+  ol { padding-left:20px; color:#aab; }
 </style>
 </head>
 <body>
 <h1>Overdrive пульт</h1>
-<button id="add" class="primary">+ Підключити машинку</button>
+<ol>
+  <li>Зарядіть машинку й поставте її на трасу.</li>
+  <li>Натисніть номер гравця і виберіть машинку в списку.</li>
+  <li>Натисніть зелену кнопку «СТАРТ».</li>
+</ol>
+<div class="players">
+  <button id="p1" style="background:#dc2626">Гравець 1<br>червоний</button>
+  <button id="p2" style="background:#15803d">Гравець 2<br>зелений</button>
+  <button id="p3" style="background:#2563eb">Гравець 3<br>синій</button>
+</div>
 <p id="msg"></p>
 <button id="stopAll" class="stop">СТОП ВСІМ</button>
 <div id="cars"></div>
@@ -34,7 +50,10 @@ const START_PIECE = 33;          // сегмент старт/фініш
 const LANE = 23, MAX_OFFSET = 68; // мм
 
 const cars = [];
-let count = 0;
+const PLAYERS = { 1: '#dc2626', 2: '#15803d', 3: '#2563eb' };
+// Канали світла: 0 червоний, 1 задні, 2 синій, 3 зелений, 4 і 5 передні
+const RGB = { 1: [14,0,0], 2: [0,14,0], 3: [0,0,14] }; // червоний, зелений, синій
+let connecting = false;
 const msg = t => document.getElementById('msg').textContent = t;
 
 // Пакет: [довжина, id, дані...]
@@ -54,6 +73,11 @@ const P = {
     v.setFloat32(6, o, true); v.setUint8(10, 0); v.setUint8(11, 0);
   }),
   battery: () => packet(0x1a),
+  // до 3 каналів за пакет, ефект 0 = постійне світло
+  lights: list => packet(0x33, 16, v => {
+    v.setUint8(2, list.length);
+    list.forEach(([ch, level], i) => [ch, 0, level, level, 0].forEach((b, j) => v.setUint8(3 + i * 5 + j, b)));
+  }),
   bye: () => packet(0x0d),
 };
 
@@ -78,8 +102,8 @@ function onData(car, v, now = performance.now()) {
     if (piece === START_PIECE && car.lastPiece !== START_PIECE) lap(car, now);
     car.lastPiece = piece;
   } else if (id === 0x2b) {
-    msg(`${car.name} злетіла з траси. Поставте її назад і додайте швидкість.`);
-    car.lapStart = null; car.lastPiece = null; car.gotOffset = false;
+    msg(`${car.name}: машинка злетіла з траси. Поставте її назад і натисніть СТАРТ.`);
+    car.lapStart = null; car.lastPiece = null; car.gotOffset = false; car.running = false;
   }
 }
 
@@ -102,12 +126,22 @@ function changeLane(car, dir) {
   car.offset = clamp(car.offset + dir * LANE);
   send(car, P.lane(car.offset));
 }
-function setSpeed(car, s, accel = 1000) {
-  car.ui.range.value = s;
-  car.ui.spd.textContent = s;
-  send(car, P.speed(s, accel));
+function start(car) {
+  car.running = true;
+  send(car, P.speed(Number(car.ui.range.value), 1000));
 }
-function stop(car) { setSpeed(car, 0, 2500); car.lapStart = null; }
+function stop(car) { car.running = false; car.lapStart = null; car.lastPiece = null; send(car, P.speed(0, 2500)); }
+
+function playerColor(car) {
+  const [r, g, b] = RGB[car.player];
+  send(car, P.lights([[0, r], [3, g], [2, b]]));
+}
+function setLights(car, on) {
+  car.lights = on;
+  const level = on ? 14 : 0;
+  send(car, P.lights([[4, level], [5, level], [1, level]]));
+  car.ui.light.textContent = on ? '💡 Вимкнути світло' : '💡 Увімкнути світло';
+}
 function resetLaps(car) {
   car.laps = 0; car.best = Infinity; car.lapStart = null;
   car.ui.laps.textContent = 0;
@@ -118,17 +152,23 @@ function makeUI(car) {
   const el = document.createElement('section');
   el.className = 'car';
   el.innerHTML = `
-    <div class="info"><b>${car.name}</b><span>Батарея: <span data-k="bat">…</span></span></div>
-    <div>Швидкість: <span data-k="spd">0</span> мм/с
-      <input type="range" min="0" max="1000" step="50" value="0" data-k="range"></div>
+    <div class="badge">${car.name}</div>
+    <div class="info"><span>Батарея: <span data-k="bat">…</span></span></div>
+    <button class="go" data-k="go">▶ СТАРТ</button>
+    <div>Швидкість: <span data-k="spd">400</span> мм/с
+      <input type="range" min="250" max="1000" step="50" value="400" data-k="range"></div>
     <div class="row"><button data-k="left">◀ Ліворуч</button><button data-k="right">Праворуч ▶</button></div>
-    <button class="stop" data-k="stop">СТОП</button>
+    <button class="stop" data-k="stop">■ СТОП</button>
+    <button data-k="light"></button>
     <div class="info"><span>Кола: <b data-k="laps">0</b></span><span>Останнє: <span data-k="last">–</span></span><span>Найкраще: <span data-k="best">–</span></span></div>
     <div class="row"><button data-k="reset">Скинути кола</button><button data-k="off">Відключити</button></div>`;
   car.ui = {};
   el.querySelectorAll('[data-k]').forEach(n => car.ui[n.dataset.k] = n);
   car.ui.range.oninput = e => car.ui.spd.textContent = e.target.value;
-  car.ui.range.onchange = e => setSpeed(car, Number(e.target.value));
+  car.ui.range.onchange = () => { if (car.running) start(car); };
+  car.ui.go.onclick = () => start(car);
+  car.ui.light.onclick = () => setLights(car, !car.lights);
+  el.style.setProperty('--c', PLAYERS[car.player]);
   car.ui.left.onclick = () => changeLane(car, -1);
   car.ui.right.onclick = () => changeLane(car, 1);
   car.ui.stop.onclick = () => stop(car);
@@ -144,11 +184,14 @@ function remove(car) {
   cars.splice(i, 1);
   clearInterval(car.timer);
   car.el.remove();
+  document.getElementById('p' + car.player).disabled = false;
   msg(`${car.name} відключена.`);
 }
 
-async function connect() {
+async function connect(player) {
+  if (connecting) return;
   if (!navigator.bluetooth) return msg('Web Bluetooth недоступний. Відкрийте в Chrome за адресою https://');
+  connecting = true;
   try {
     const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
     if (cars.some(c => c.device === device)) return msg('Ця машинка вже підключена.');
@@ -156,23 +199,28 @@ async function connect() {
     const server = await device.gatt.connect();
     const service = await server.getPrimaryService(SERVICE);
     const rx = await service.getCharacteristic(NOTIFY);
-    const car = { device, name: 'Машинка ' + ++count, tx: await service.getCharacteristic(WRITE),
+    const car = { device, player, name: 'Гравець ' + player, running: false, lights: true, tx: await service.getCharacteristic(WRITE),
       queue: Promise.resolve(), offset: 0, gotOffset: false, laps: 0, best: Infinity, lapStart: null, lastPiece: null };
     makeUI(car);
     cars.push(car);
+    document.getElementById('p' + player).disabled = true;
     device.addEventListener('gattserverdisconnected', () => remove(car), { once: true });
     rx.addEventListener('characteristicvaluechanged', e => onData(car, e.target.value));
     await rx.startNotifications();
     await send(car, P.sdkMode());
     await send(car, P.battery());
+    playerColor(car);
+    setLights(car, true);
     car.timer = setInterval(() => send(car, P.battery()), 15000);
-    msg(car.name + ' готова.');
+    msg(car.name + ': готово, тисніть СТАРТ.');
   } catch (e) {
     msg('Не вдалося підключити: ' + e.message);
+  } finally {
+    connecting = false;
   }
 }
 
-document.getElementById('add').onclick = connect;
+[1, 2, 3].forEach(n => document.getElementById('p' + n).onclick = () => connect(n));
 document.getElementById('stopAll').onclick = () => cars.forEach(stop);
 </script>
 </body>
