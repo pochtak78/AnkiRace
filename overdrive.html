@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overdrive пульт</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; padding:16px; background:#111418; color:#eef; font:16px system-ui,sans-serif; }
+  h1 { font-size:20px; margin:0 0 12px; }
+  button { font:inherit; border:0; border-radius:10px; padding:14px; background:#2b3440; color:#eef; touch-action:manipulation; }
+  .primary { background:#2563eb; width:100%; }
+  .stop { background:#dc2626; width:100%; font-weight:700; font-size:20px; }
+  .car { background:#1a1f27; border-radius:14px; padding:14px; margin-top:14px; display:grid; gap:10px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .info { display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; color:#aab; font-size:14px; }
+  input[type=range] { width:100%; height:36px; }
+  #msg { color:#fbbf24; min-height:1.4em; }
+  #stopAll { margin-top:14px; }
+</style>
+</head>
+<body>
+<h1>Overdrive пульт</h1>
+<button id="add" class="primary">+ Підключити машинку</button>
+<p id="msg"></p>
+<button id="stopAll" class="stop">СТОП ВСІМ</button>
+<div id="cars"></div>
+
+<script>
+const SERVICE = 'be15beef-6186-407e-8381-0bd89c4d8df4';
+const NOTIFY  = 'be15bee0-6186-407e-8381-0bd89c4d8df4';
+const WRITE   = 'be15bee1-6186-407e-8381-0bd89c4d8df4';
+const START_PIECE = 33;          // сегмент старт/фініш
+const LANE = 23, MAX_OFFSET = 68; // мм
+
+const cars = [];
+let count = 0;
+const msg = t => document.getElementById('msg').textContent = t;
+
+// Пакет: [довжина, id, дані...]
+function packet(id, size = 0, fill) {
+  const v = new DataView(new ArrayBuffer(2 + size));
+  v.setUint8(0, 1 + size);
+  v.setUint8(1, id);
+  if (fill) fill(v);
+  return v.buffer;
+}
+const P = {
+  sdkMode: () => packet(0x90, 2, v => { v.setUint8(2, 1); v.setUint8(3, 1); }),
+  speed: (s, a) => packet(0x24, 5, v => { v.setInt16(2, s, true); v.setInt16(4, a, true); v.setUint8(6, 0); }),
+  offset: o => packet(0x2c, 4, v => v.setFloat32(2, o, true)),
+  lane: o => packet(0x25, 10, v => {
+    v.setUint16(2, 300, true); v.setUint16(4, 2500, true);
+    v.setFloat32(6, o, true); v.setUint8(10, 0); v.setUint8(11, 0);
+  }),
+  battery: () => packet(0x1a),
+  bye: () => packet(0x0d),
+};
+
+// Команди йдуть по черзі, бо BLE не приймає дві одночасно
+function send(car, data) {
+  car.queue = car.queue
+    .then(() => car.tx.writeValueWithoutResponse(data))
+    .catch(e => msg(`${car.name}: ${e.message}`));
+  return car.queue;
+}
+
+const fmt = ms => (ms / 1000).toFixed(2) + ' с';
+
+function onData(car, v, now = performance.now()) {
+  if (v.byteLength < 2) return;
+  const id = v.getUint8(1);
+  if (id === 0x1b && v.byteLength >= 4) {
+    car.ui.bat.textContent = (v.getUint16(2, true) / 1000).toFixed(2) + ' В';
+  } else if (id === 0x27 && v.byteLength >= 10) {
+    const piece = v.getUint8(3);
+    if (!car.gotOffset) { car.offset = clamp(v.getFloat32(4, true)); car.gotOffset = true; send(car, P.offset(car.offset)); }
+    if (piece === START_PIECE && car.lastPiece !== START_PIECE) lap(car, now);
+    car.lastPiece = piece;
+  } else if (id === 0x2b) {
+    msg(`${car.name} злетіла з траси. Поставте її назад і додайте швидкість.`);
+    car.lapStart = null; car.lastPiece = null; car.gotOffset = false;
+  }
+}
+
+function lap(car, now) {
+  if (car.lapStart != null) {
+    const t = now - car.lapStart;
+    if (t < 1000) return;   // захист від подвійного спрацювання
+    car.laps++;
+    car.best = Math.min(car.best, t);
+    car.ui.laps.textContent = car.laps;
+    car.ui.last.textContent = fmt(t);
+    car.ui.best.textContent = fmt(car.best);
+  }
+  car.lapStart = now;
+}
+
+const clamp = o => Number.isFinite(o) ? Math.max(-MAX_OFFSET, Math.min(MAX_OFFSET, o)) : 0;
+
+function changeLane(car, dir) {
+  car.offset = clamp(car.offset + dir * LANE);
+  send(car, P.lane(car.offset));
+}
+function setSpeed(car, s, accel = 1000) {
+  car.ui.range.value = s;
+  car.ui.spd.textContent = s;
+  send(car, P.speed(s, accel));
+}
+function stop(car) { setSpeed(car, 0, 2500); car.lapStart = null; }
+function resetLaps(car) {
+  car.laps = 0; car.best = Infinity; car.lapStart = null;
+  car.ui.laps.textContent = 0;
+  car.ui.last.textContent = car.ui.best.textContent = '–';
+}
+
+function makeUI(car) {
+  const el = document.createElement('section');
+  el.className = 'car';
+  el.innerHTML = `
+    <div class="info"><b>${car.name}</b><span>Батарея: <span data-k="bat">…</span></span></div>
+    <div>Швидкість: <span data-k="spd">0</span> мм/с
+      <input type="range" min="0" max="1000" step="50" value="0" data-k="range"></div>
+    <div class="row"><button data-k="left">◀ Ліворуч</button><button data-k="right">Праворуч ▶</button></div>
+    <button class="stop" data-k="stop">СТОП</button>
+    <div class="info"><span>Кола: <b data-k="laps">0</b></span><span>Останнє: <span data-k="last">–</span></span><span>Найкраще: <span data-k="best">–</span></span></div>
+    <div class="row"><button data-k="reset">Скинути кола</button><button data-k="off">Відключити</button></div>`;
+  car.ui = {};
+  el.querySelectorAll('[data-k]').forEach(n => car.ui[n.dataset.k] = n);
+  car.ui.range.oninput = e => car.ui.spd.textContent = e.target.value;
+  car.ui.range.onchange = e => setSpeed(car, Number(e.target.value));
+  car.ui.left.onclick = () => changeLane(car, -1);
+  car.ui.right.onclick = () => changeLane(car, 1);
+  car.ui.stop.onclick = () => stop(car);
+  car.ui.reset.onclick = () => resetLaps(car);
+  car.ui.off.onclick = async () => { stop(car); await send(car, P.bye()); car.device.gatt.disconnect(); };
+  car.el = el;
+  document.getElementById('cars').append(el);
+}
+
+function remove(car) {
+  const i = cars.indexOf(car);
+  if (i < 0) return;
+  cars.splice(i, 1);
+  clearInterval(car.timer);
+  car.el.remove();
+  msg(`${car.name} відключена.`);
+}
+
+async function connect() {
+  if (!navigator.bluetooth) return msg('Web Bluetooth недоступний. Відкрийте в Chrome за адресою https://');
+  try {
+    const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    if (cars.some(c => c.device === device)) return msg('Ця машинка вже підключена.');
+    msg('Підключення…');
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    const rx = await service.getCharacteristic(NOTIFY);
+    const car = { device, name: 'Машинка ' + ++count, tx: await service.getCharacteristic(WRITE),
+      queue: Promise.resolve(), offset: 0, gotOffset: false, laps: 0, best: Infinity, lapStart: null, lastPiece: null };
+    makeUI(car);
+    cars.push(car);
+    device.addEventListener('gattserverdisconnected', () => remove(car), { once: true });
+    rx.addEventListener('characteristicvaluechanged', e => onData(car, e.target.value));
+    await rx.startNotifications();
+    await send(car, P.sdkMode());
+    await send(car, P.battery());
+    car.timer = setInterval(() => send(car, P.battery()), 15000);
+    msg(car.name + ' готова.');
+  } catch (e) {
+    msg('Не вдалося підключити: ' + e.message);
+  }
+}
+
+document.getElementById('add').onclick = connect;
+document.getElementById('stopAll').onclick = () => cars.forEach(stop);
+</script>
+</body>
+</html>
